@@ -19,7 +19,7 @@ Classe CapacitanceWorker — mesures capacitives sur QCoDeS.
 Sweeps disponibles :
     - sweep_B         : balayage champ magnétique (1D, pendant rampe continue)
     - sweep_gate      : balayage tension de grille (1D, N cycles UP/DOWN)
-    - sweep_frequency : balayage de fréquence (1D, N cycles DOWN/UP)
+    - sweep_frequency : balayage de fréquence (1D, f_initial → f_final)
     - sweep_B_Vg      : 2D champ × grille  (step=B, sweep=Vg UP+DOWN)
     - sweep_T_B       : 2D température × champ (rampe continue)
     - sweep_T_Vg      : 2D température × grille (UP+DOWN)
@@ -656,188 +656,72 @@ class CapacitanceWorker:
     
     def sweep_frequency(
         self,
-        fmin: float = 10,
-        fmax: float = 10000,
-        step: float = 5,
-        N: int = 1,
+        f_initial: float = 10.0,
+        f_final: float = 1000.0,
+        step: float = 5.0,
         delay: float = 0.1,
         addname: str = "",
         C_name: str = "C",
         abort_event=None,
-    ) -> tuple[int, int]:
+    ) -> int:
         """
-        Balayage de fréquence (N cycles DOWN / UP).
+        Balayage unique de la fréquence de f_initial à f_final (Vac constant).
 
-        La tension Vac est maintenue constante.
-        La fréquence est pilotée par l'oscillateur interne du lock-in.
+        f_final peut être inférieur à f_initial (balayage descendant).
+        f et V_ac,rms sont relus sur l'oscillateur à chaque point. À la fin,
+        l'oscillateur revient à la fréquence qu'il avait avant le balayage.
 
         Returns
         -------
-        (run_id_down, run_id_up)
+        int : run_id QCoDeS
         """
-
-        # Vérifications
-        if fmin <= 0 or fmax <= 0:
+        if f_initial <= 0 or f_final <= 0:
             raise ValueError("Les fréquences doivent être positives.")
 
-        if fmax <= fmin:
-            raise ValueError("fmax doit être supérieur à fmin.")
+        freq_p   = getattr(self._exc, self.exc_freq_param)
+        f_before = freq_p()
+        sweep    = _make_lin_sweep(f_initial, f_final, step)
+        params   = self._collect_params()
 
-        if step <= 0:
-            raise ValueError("step doit être strictement positif.")
+        I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+        t_p = ElapsedTime()
 
-        if N < 1:
-            raise ValueError("N doit être supérieur ou égal à 1.")
-
-        # Paramètres de l'oscillateur
-        exc = self._exc
-
-        # On conserve l'amplitude initiale
-        f_initial, vrms = self.excitation()
-
-        # Grilles de fréquence
-        sweep_down = _make_lin_sweep(fmax, fmin, step)
-        sweep_up = _make_lin_sweep(fmin, fmax, step)
-
-        # Paramètres à mesurer
-        params = self._collect_params()
-
-        # Paramètre de fréquence utilisé comme setpoint QCoDeS
-        freq_p = getattr(exc, self.exc_freq_param)
-
-        # Temps écoulé
-        elapsed = ElapsedTime()
-
-        def _register(meas):
-            cycle = ManualParameter(
-                name="cycle",
-                label="Cycle",
-                unit=""
-            )
-
-            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
-            t_p = ElapsedTime()
-
-            meas.register_parameter(cycle)
-            meas.register_parameter(freq_p)
-
-            sp = (cycle, freq_p)
-
-            self._register_params(meas, sp, params)
-
-            for p in (I_p, C_p, f_p, v_p, t_p):
-                meas.register_parameter(p, setpoints=sp)
-
-            return cycle, I_p, C_p, f_p, v_p, t_p
-
-        # Measurements DOWN et UP
-        meas_d = Measurement(
-            name="frequency_sweep_DOWN_" + addname,
+        meas = Measurement(
+            name=f"frequency_sweep_{addname}",
             exp=self.ctx.experiment,
             station=self.ctx.station,
         )
+        meas.register_parameter(freq_p)
+        sp = (freq_p,)
+        self._register_params(meas, sp, params)
+        for p in (I_p, C_p, f_p, v_p, t_p):
+            meas.register_parameter(p, setpoints=sp)
 
-        meas_u = Measurement(
-            name="frequency_sweep_UP_" + addname,
-            exp=self.ctx.experiment,
-            station=self.ctx.station,
-        )
-
-        cyc_d, I_d, C_d, f_d, v_d, t_d = _register(meas_d)
-        cyc_u, I_u, C_u, f_u, v_u, t_u = _register(meas_u)
-
-        # On démarre à fmax
-        self.set_frequency(fmax)
-        
-        print("DOWN :", sweep_down[:10])
-        print("UP   :", sweep_up[:10])
-        print("Nombre de points DOWN :", len(sweep_down))
-        print("Nombre de points UP :", len(sweep_up))
-
-        with meas_d.run() as ds_d, meas_u.run() as ds_u:
-
-            elapsed.reset()
-
-            for n in range(N):
-
-                self._check_abort(abort_event)
-
-                # DOWN puis UP
-                for ds, cyc, I_p, C_p, f_p, v_p, t_p, freq_sweep in [
-                    (
-                        ds_d, cyc_d, I_d, C_d,
-                        f_d, v_d, t_d, sweep_down
-                    ),
-                    (
-                        ds_u, cyc_u, I_u, C_u,
-                        f_u, v_u, t_u, sweep_up
-                    ),
-                ]:
-
-                    for freq in freq_sweep:
-
-                        self._check_abort(abort_event)
-
-                        freq = float(np.round(freq, 10))
-
-                        # Réglage fréquence
-                        self.set_frequency(freq)
-
-                        # Temps de stabilisation
-                        time.sleep(delay)
-
-                        # Lecture fréquence et amplitude réelles
-                        f_actual, vrms_actual = self.excitation()
-
-                        # Temps écoulé
-                        t = elapsed()
-
-                        # Acquisition des paramètres
-                        measured = {
-                            p: p() for p in params
-                        }
-
-                        # Calcul courant et capacité
-                        I, C = self._compute_IC(
-                            measured,
-                            f_actual,
-                            vrms_actual
-                        )
-
-                        # Enregistrement QCoDeS
-                        ds.add_result(
-                            (cyc, n),
-                            (freq_p, f_actual),
-                            (t_p, t),
-                            *[
-                                (p, value)
-                                for p, value in measured.items()
-                            ],
-                            (I_p, I),
-                            (C_p, C),
-                            (f_p, f_actual),
-                            (v_p, vrms_actual),
-                        )
-
-                        print(
-                            f"[n={n}] "
-                            f"f={f_actual:.3f} Hz | "
-                            f"Vac={vrms_actual:.4g} Vrms | "
-                            f"I={I:.3e} A | "
-                            f"C={C:.3e} F | "
-                            f"t={t:.1f}s"
-                        )
-
-        print(
-            f"sweep_frequency — "
-            f"DOWN run_id: {ds_d.run_id} | "
-            f"UP run_id: {ds_u.run_id}"
-        )
-
-        # Retour à la fréquence initiale
         self.set_frequency(f_initial)
 
-        return ds_d.run_id, ds_u.run_id
+        try:
+            with meas.run() as ds:
+                t_p.reset()
+                for f_set in sweep:
+                    self._check_abort(abort_event)
+                    freq_p(float(np.round(f_set, 10)))
+                    time.sleep(delay)
+                    f, vrms = self.excitation()
+                    t = t_p()
+                    measured = {p: p() for p in params}
+                    I, C = self._compute_IC(measured, f, vrms)
+                    ds.add_result(
+                        (freq_p, f), (t_p, t),
+                        *[(p, v) for p, v in measured.items()],
+                        (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                    )
+                    print(f"f={f:.3f} Hz | Vac={vrms:.4g} Vrms | "
+                          f"I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+        finally:
+            self.set_frequency(f_before)
+
+        print(f"sweep_frequency — run_id: {ds.run_id}")
+        return ds.run_id
 
     # -----------------------------------------------------------------------
     # 2D — Champ × Grille  →  délégué à _run_2d_sweep

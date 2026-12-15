@@ -69,7 +69,9 @@ def test_sweep_gate_recovers_C(worker):
 
 def test_sweep_frequency_recovers_C_and_restores_f(worker):
     worker.set_frequency(17.0)
-    id_d, id_u = worker.sweep_frequency(fmin=10, fmax=30, step=10, N=1, delay=0)
-    C = load_by_id(id_u).get_parameter_data("C")["C"]["C"]
-    assert np.allclose(C, C0)
+    run_id = worker.sweep_frequency(f_initial=30, f_final=10, step=10, delay=0)
+    data = load_by_id(run_id).get_parameter_data("C")["C"]
+    assert set(data) == {"lockin1_oscillator_frequency", "C"}   # pas de "cycle"
+    assert np.allclose(data["lockin1_oscillator_frequency"], [30, 20, 10])
+    assert np.allclose(data["C"], C0)
     assert worker.excitation()[0] == 17.0

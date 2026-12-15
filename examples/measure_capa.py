@@ -67,13 +67,12 @@ worker.sweep_gate(
 # =============================================================================
 
 worker.sweep_frequency(
-    fmin    = 10,     # Hz
-    fmax    = 1000,   # Hz
-    step    = 5,      # Hz
-    N       = 1,
-    delay   = 0.25,   # s
-    addname = "",
-    C_name  = "C",
+    f_initial = 10,     # Hz
+    f_final   = 1000,   # Hz (peut être < f_initial)
+    step      = 5,      # Hz
+    delay     = 0.25,   # s
+    addname   = "",
+    C_name    = "C",
 )
 
 #%%
