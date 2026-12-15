@@ -1,0 +1,44 @@
+# Sweep reference
+
+All sweeps are methods of `CapacitanceWorker`. Each returns the QCoDeS run id(s). Sweeps with two directions save DOWN and UP in two separate datasets. All accept:
+
+- `addname`: suffix appended to the dataset name
+- `C_name`: name of the capacitance column (default `"C"`)
+- `abort_event`: optional `threading.Event` to stop the sweep from another thread (raises `MeasurementAborted`)
+
+## Utilities (no recording)
+
+| method | action |
+|---|---|
+| `set_Vg(V, step=0.01, delay=0.1)` | gentle ramp of the gate voltage to V |
+| `set_Vac(Vrms)` | oscillator amplitude (Vrms) |
+| `set_frequency(f)` | oscillator frequency (Hz) |
+| `excitation()` | returns `(f, Vrms)` read on the oscillator |
+| `go_to_B(B, ramp_rate=0.005)` | ramps the magnet and waits for it to reach B |
+| `wait_stabilization(T, tol=0.016, ...)` | waits until the Lakeshore reads T ± tol |
+
+## 1D sweeps
+
+### `sweep_gate(Vmin, Vmax, step, N=1, delay=0.05)`
+N cycles Vmax → Vmin (DOWN) then Vmin → Vmax (UP). Setpoints: `cycle`, `Vg`. Returns `(run_id_down, run_id_up)`.
+
+### `sweep_frequency(fmin, fmax, step, N=1, delay=0.1)`
+N cycles fmax → fmin then fmin → fmax at constant Vac. f and Vac are read back at every point. The frequency returns to its initial value at the end. Returns `(run_id_down, run_id_up)`.
+
+### `sweep_B(B_target, ramp_rate=0.005, sleep=0.5)`
+Records continuously while the magnet ramps from its current field to `B_target`, one point every `sleep` seconds. Returns `run_id`.
+
+## 2D sweeps
+
+### `sweep_B_Vg(Bmin, Bmax, Bstep, B_rate, Vgmin, Vgmax, Vgstep, delay_vg, delay_point)`
+For each field from Bmin to Bmax (step Bstep): Vg DOWN then UP. Returns `(run_id_down, run_id_up)`.
+
+### `sweep_T_B(T_list, Bmin, Bmax, B_rate, sleep=2.0, alternate_B=True, tol_T, recheck_delay, stable_delay, lakeshore_output=1)`
+For each temperature in `T_list`: stabilise, then record during a continuous field ramp. With `alternate_B=True` the ramp direction alternates (zigzag), which avoids going back to Bmin at each step. Returns `run_id`.
+
+### `sweep_T_Vg(T_list, Vgmin, Vgmax, Vgstep, delay_vg, delay_point, tol_T, recheck_delay, stable_delay, lakeshore_output=1)`
+For each temperature in `T_list`: stabilise, then Vg DOWN and UP. Returns `(run_id_down, run_id_up)`.
+
+## Temperature stabilisation
+
+`wait_stabilization` waits until |T − T_target| < `tol`, waits `recheck_delay`, checks again, then waits `stable_delay` before returning. It reads Lakeshore channel `"A"` by default, while the T stored in 2D sweeps is read on channel `"D"` (sample).

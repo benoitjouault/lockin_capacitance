@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# QCoDeS data (keep measurements out of git)
+*.db
+*.db-wal
+*.db-shm
+*.csv
+
+# Spyder / IDE
+.spyproject/
+.idea/
+.vscode/

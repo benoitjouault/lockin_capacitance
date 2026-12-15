@@ -1,0 +1,1013 @@
+# -*- coding: utf-8 -*-
+"""
+lockin_capacitance.worker
+=========================
+Classe CapacitanceWorker — mesures capacitives sur QCoDeS.
+
+  1. La grille est pilotée sans SMU :
+        Vg (DC)   → sortie DAC1/DAC2 d'un lock-in (gate_name / gate_param)
+        Vac_rms   → excitation AC : oscillateur interne d'un lock-in (exc_name),
+                    amplitude directement en Vrms (OA. du 7225)
+  2. I et C sont calculés par _compute_IC :
+        I = Y / Igain                       (Y du lock-in de rôle "I")
+        C = I / (2π · f · V_ac,rms · Vgain)
+     Vgain est l'atténuation de l'additionneur de tension (1/11 par défaut).
+     f et V_ac,rms sont lus sur l'oscillateur une fois par sweep (à chaque
+     point pour sweep_frequency) et enregistrés comme colonnes
+     (frequency, Vac_rms).
+
+Sweeps disponibles :
+    - sweep_B         : balayage champ magnétique (1D, pendant rampe continue)
+    - sweep_gate      : balayage tension de grille (1D, N cycles UP/DOWN)
+    - sweep_frequency : balayage de fréquence (1D, N cycles DOWN/UP)
+    - sweep_B_Vg      : 2D champ × grille  (step=B, sweep=Vg UP+DOWN)
+    - sweep_T_B       : 2D température × champ (rampe continue)
+    - sweep_T_Vg      : 2D température × grille (UP+DOWN)
+
+Les sweeps en courant (sweep_I, sweep_I_B, sweep_I_Vg, sweep_T_I) et
+multiprobes n'existent pas ici : pas de source de courant ni de matrice.
+
+Utilitaires partagés :
+    - go_to_B        : rampe vers un champ cible et attend la stabilisation
+    - set_Vg         : rampe douce de Vg (DAC d'un lock-in)
+    - set_Vac        : amplitude d'excitation (Vrms)
+    - set_frequency  : fréquence d'excitation (Hz)
+"""
+
+import time
+import numpy as np
+from qcodes.dataset import Measurement
+from qcodes.parameters import Parameter, ManualParameter
+
+try:   # version du labo si le paquet `instruments` est installé
+    from instruments.elapsedtime import ElapsedTime
+except ImportError:
+    from ._elapsed import ElapsedTime
+
+
+# ---------------------------------------------------------------------------
+# Exception d'annulation
+# ---------------------------------------------------------------------------
+
+class MeasurementAborted(Exception):
+    """
+    Levée quand l'utilisateur demande l'arrêt d'une mesure en cours.
+    Ne signale pas une erreur instrument : c'est une sortie volontaire.
+    """
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Helpers internes
+# ---------------------------------------------------------------------------
+
+def _make_lin_sweep(v_start: float, v_end: float, step: float) -> np.ndarray:
+    """Grille linéaire entre v_start et v_end avec pas step (inclusif)."""
+    if step <= 0:
+        raise ValueError("step doit être > 0")
+    npts = int(round(abs(v_end - v_start) / step)) + 1
+    return np.linspace(v_start, v_end, npts)
+
+
+# ---------------------------------------------------------------------------
+# Classe principale
+# ---------------------------------------------------------------------------
+
+class CapacitanceWorker:
+    """
+    Centralise les mesures capacitives sur QCoDeS.
+
+    Parameters
+    ----------
+    ctx : objet contexte QCoDeS
+        Doit exposer .instruments (dict), .experiment et .station.
+    magnet_name : str
+        Clé de l'aimant dans ctx.instruments.
+    exc_name : str
+        Clé du lock-in dont l'oscillateur interne fournit l'excitation AC.
+    exc_amp_param, exc_freq_param : str
+        Paramètres de cet oscillateur : amplitude (Vrms) et fréquence (Hz).
+    lakeshore_name : str
+        Clé du Lakeshore dans ctx.instruments.
+    lockin_roles : dict
+        Mapping {"I": ...} vers la clé du lock-in qui mesure le courant.
+    gate_name, gate_param : str
+        Instrument et paramètre qui fixent Vg (DC), ex. ("lockin1", "dac1")
+        pour la sortie DAC1 d'un lock-in 7225.
+    Igain : float
+        Gain du préampli courant (V_lock-in / I_réel), typiquement négatif.
+    Vgain : float
+        Gain (ou plutôt perte...) de l'additionneur de tension (1/11 par défaut).
+    """
+
+    def __init__(
+        self,
+        ctx,
+        magnet_name: str | None = None,
+        exc_name: str | None = None,
+        lakeshore_name: str | None = None,
+        lockin_roles: dict | None = None,
+        Igain: float = -1e6,
+        Vgain: float = 1/11.0,
+        gate_name: str | None = None,
+        gate_param: str = "dac1",
+        exc_amp_param: str = "oscillator_amplitude",
+        exc_freq_param: str = "oscillator_frequency",
+    ):
+        self.ctx = ctx
+        self.magnet_name = magnet_name
+        self.exc_name = exc_name
+        self.exc_amp_param = exc_amp_param
+        self.exc_freq_param = exc_freq_param
+        self.gate_name = gate_name
+        self.gate_param = gate_param
+        self.lakeshore_name = lakeshore_name
+        self.lockin_roles = lockin_roles or {}
+        self.Igain = Igain
+        self.Vgain = Vgain
+
+    # -----------------------------------------------------------------------
+    # Propriétés / accès aux instruments
+    # -----------------------------------------------------------------------
+
+    def _require(self, name: str | None, label: str):
+        """Lève une erreur explicite si un instrument n'a pas été configuré."""
+        if name is None:
+            raise RuntimeError(
+                f"{label} non défini — passez {label.lower().replace(' ', '_')}=... au constructeur"
+            )
+        if name not in self.ctx.instruments:
+            raise RuntimeError(
+                f"{label} introuvable : '{name}' absent de ctx.instruments"
+            )
+        return self.ctx.instruments[name]
+
+    @staticmethod
+    def _check_abort(abort_event) -> None:
+        """Lève MeasurementAborted si abort_event est fourni et a été déclenché."""
+        if abort_event is not None and abort_event.is_set():
+            raise MeasurementAborted("Mesure interrompue par l'utilisateur")
+
+    @property
+    def _magnet(self):
+        return self._require(self.magnet_name, "magnet_name")
+
+    @property
+    def _exc(self):
+        return self._require(self.exc_name, "exc_name")
+
+    @property
+    def _vg(self):
+        """Paramètre QCoDeS qui fixe Vg (DAC d'un lock-in)."""
+        inst = self._require(self.gate_name, "gate_name")
+        return getattr(inst, self.gate_param)
+
+    @property
+    def _ls(self):
+        return self._require(self.lakeshore_name, "lakeshore_name")
+
+    @property
+    def _li_i(self):
+        key = self.lockin_roles.get("I")
+        return self._require(key, "lockin_roles['I']")
+
+    # -----------------------------------------------------------------------
+    # Utilitaires partagés
+    # -----------------------------------------------------------------------
+
+    def go_to_B(self, B: float = 0.0, ramp_rate: float = 0.005, abort_event=None) -> None:
+        """Rampe vers le champ B (T) et attend la stabilisation."""
+        magnet = self._magnet
+        print(f"→ B cible = {B} T (rate = {ramp_rate} T/s)...")
+        magnet.GRPZ.ramp_status("HOLD")
+        time.sleep(1.0)
+        magnet.GRPZ.field_ramp_rate(ramp_rate)
+        magnet.GRPZ.field_target(B)
+        magnet.ramp(mode="simul")
+        while magnet.GRPZ.ramp_status() == "TO SET":
+            if abort_event is not None and abort_event.is_set():
+                magnet.GRPZ.ramp_status("HOLD")   # on sécurise l'aimant AVANT de lever
+                print("  Rampe stoppée (HOLD) — abort demandé")
+                raise MeasurementAborted("go_to_B interrompu")
+            print(f"  B = {magnet.GRPZ.field():.4f} T — stabilisation...")
+            time.sleep(0.5)
+        print(f"  B = {magnet.GRPZ.field():.4f} T ✓")
+
+    def set_Vg(self, V: float = 0.0, step: float = 0.01, delay: float = 0.1, abort_event=None) -> None:
+        """Rampe douce de Vg (DAC d'un lock-in) vers V (V)."""
+        vg_p = self._vg
+        v_start = vg_p()
+        sweep = _make_lin_sweep(v_start, V, step)
+
+        for vg in sweep:
+            self._check_abort(abort_event)
+            vg_p(float(np.round(vg, 10)))
+            print(f"  Vg = {vg:.3f} V")
+            time.sleep(delay)
+        print(f"  Vg = {V:.3f} V ✓")
+
+    def set_Vac(self, Vrms: float) -> None:
+        """Règle l'excitation AC : amplitude de l'oscillateur du lock-in, en Vrms."""
+        getattr(self._exc, self.exc_amp_param)(Vrms)
+        print(f"  Vac = {Vrms:.4g} Vrms ✓")
+
+    def set_frequency(self, f: float) -> None:
+        """Règle la fréquence d'excitation (Hz)."""
+        getattr(self._exc, self.exc_freq_param)(f)
+        print(f"  f = {f:.4g} Hz ✓")
+
+    def excitation(self) -> tuple[float, float]:
+        """Lit (f [Hz], V_ac,rms [V]) sur l'oscillateur du lock-in."""
+        exc = self._exc
+        return getattr(exc, self.exc_freq_param)(), getattr(exc, self.exc_amp_param)()
+
+    def wait_stabilization(
+        self,
+        T: float,
+        tol: float = 0.016,
+        check_interval: float = 5.0,
+        recheck_delay: float = 15.0,
+        stable_delay: float = 30.0,
+        channel: str = "A",
+        abort_event=None,
+    ) -> None:
+        """
+        Attend que la température du Lakeshore soit stable à T ± tol (K).
+
+        Algorithme :
+          1. Attend que |T_meas - T| < tol
+          2. Attend recheck_delay secondes, re-vérifie
+          3. Si toujours stable, attend stable_delay avant de rendre la main
+        """
+        ls = self._ls
+        sensor = getattr(ls, channel)
+        print(f"→ Attente stabilisation T = {T} K (tol = {tol} K)...")
+        while True:
+            self._check_abort(abort_event)
+            Ta = sensor.temperature()
+            if abs(Ta - T) < tol:
+                print(f"  T={Ta:.3f} K — vérifié une fois, attente {recheck_delay:.0f}s...")
+                time.sleep(recheck_delay)
+                self._check_abort(abort_event)
+                Ta = sensor.temperature()
+                if abs(Ta - T) < tol:
+                    print(f"  T={Ta:.3f} K — stabilisé ✓, attente {stable_delay:.0f}s avant mesure")
+                    time.sleep(stable_delay)
+                    return
+                else:
+                    print(f"  T={Ta:.3f} K — double-vérification échouée, on continue...")
+            else:
+                print(f"  T={Ta:.3f} K ≠ {T} K, attente...")
+            time.sleep(check_interval)
+
+    # -----------------------------------------------------------------------
+    # Collecteurs de paramètres
+    # -----------------------------------------------------------------------
+
+    def _collect_params(self, exclude: list[str] | None = None) -> list:
+        """
+        Collecte automatique de tous les paramètres loggables
+        (champ, températures Lakeshore, X et Y des lock-ins)
+        en excluant les instruments listés dans `exclude`.
+        """
+        exclude = set(exclude or [])
+        params = []
+        for name, inst in self.ctx.instruments.items():
+            if name in exclude:
+                continue
+            if hasattr(inst, "GRPZ") and hasattr(inst.GRPZ, "field"):
+                params.append(inst.GRPZ.field)
+            for ch in ("A", "B", "D"):
+                ch_obj = getattr(inst, ch, None)
+                if ch_obj is not None and hasattr(ch_obj, "temperature"):
+                    params.append(ch_obj.temperature)
+            if hasattr(inst, "x"):
+                params.append(inst.x)
+            if hasattr(inst, "y"):
+                params.append(inst.y)
+        return params
+
+    # -----------------------------------------------------------------------
+    # Calculs I/C à partir du lock-in (remplace _compute_RRI)
+    # -----------------------------------------------------------------------
+
+    def _compute_IC(self, measured_values: dict, f: float, vrms: float) -> tuple[float, float]:
+        """
+        Retourne (I, C) calculés depuis Y du lock-in de rôle "I".
+        `measured_values` est un dict {param_obj: valeur}.
+        f et vrms : excitation lue sur l'oscillateur (Hz, V rms).
+        """
+        y_i = measured_values[self._li_i.y]
+        I = y_i / self.Igain
+        C = I / (2 * np.pi * f * vrms * self.Vgain) if f > 0 and vrms > 0 else np.nan
+        return I, C
+
+    # -----------------------------------------------------------------------
+    # Enregistrement des paramètres QCoDeS
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _make_IC_params(C_name: str = "C") -> tuple[Parameter, Parameter, Parameter, Parameter]:
+        """I, C, et l'excitation (f, V_ac,rms) enregistrée à chaque point."""
+        return (
+            Parameter(name="I",         label="I",                    unit="A"),
+            Parameter(name=C_name,      label=C_name,                 unit="F"),
+            Parameter(name="frequency", label="Excitation frequency", unit="Hz"),
+            Parameter(name="Vac_rms",   label="Excitation Vac (rms)", unit="V"),
+        )
+
+    def _register_params(self, meas, setpoints: tuple, params: list) -> None:
+        for p in params:
+            meas.register_parameter(p, setpoints=setpoints)
+
+    # -----------------------------------------------------------------------
+    # Kernel générique : sweep 2D point-à-point avec directions UP et DOWN
+    # -----------------------------------------------------------------------
+
+    def _run_2d_sweep(
+        self,
+        name: str,
+        step_param,
+        step_values: np.ndarray,
+        sweep_param,
+        sweep_values_dn: np.ndarray,
+        sweep_values_up: np.ndarray,
+        go_to_step,
+        go_to_sweep_start,
+        set_sweep,
+        params: list,
+        delay_sweep: float = 0.01,
+        delay_point: float = 0.05,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        Kernel générique pour les sweeps 2D point-à-point avec UP et DOWN.
+
+        Pour chaque valeur de `step_values` :
+          1. positionne l'axe lent via go_to_step(val)
+          2. pour DOWN : repart de sweep_values_dn[0], balaie point par point
+          3. pour UP   : repart de sweep_values_up[0], balaie point par point
+        Les deux directions sont enregistrées dans deux datasets séparés.
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+        f, vrms = self.excitation()
+
+        def _build_meas(suffix):
+            """Crée et enregistre un Measurement pour une direction."""
+            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+            t_p = ElapsedTime()
+            meas = Measurement(
+                name=f"{name}_{suffix}_{addname}",
+                exp=self.ctx.experiment,
+                station=self.ctx.station,
+            )
+            meas.register_parameter(step_param)
+            meas.register_parameter(sweep_param)
+            sp = (step_param, sweep_param)
+            self._register_params(meas, sp, params)
+            for p in (I_p, C_p, f_p, v_p, t_p):
+                meas.register_parameter(p, setpoints=sp)
+            return meas, I_p, C_p, f_p, v_p, t_p
+
+        meas_d, I_d, C_d, f_d, v_d, t_d = _build_meas("DOWN")
+        meas_u, I_u, C_u, f_u, v_u, t_u = _build_meas("UP")
+
+        with meas_d.run() as ds_d, meas_u.run() as ds_u:
+            t_d.reset()
+            t_u.reset()
+            for step_val in step_values:
+                self._check_abort(abort_event)
+                step_val = float(np.round(step_val, 10))
+                # go_to_step peut retourner la valeur réelle (ex. T lue)
+                # ou None → on lit step_param() pour les params instruments.
+                step_now = go_to_step(step_val)
+                if step_now is None:
+                    step_now = step_param()
+
+                for ds, I_p, C_p, f_p, v_p, t_p, sweep_vals in [
+                    (ds_d, I_d, C_d, f_d, v_d, t_d, sweep_values_dn),
+                    (ds_u, I_u, C_u, f_u, v_u, t_u, sweep_values_up),
+                ]:
+                    go_to_sweep_start(sweep_vals[0])
+
+                    for sw_val in sweep_vals:
+                        self._check_abort(abort_event)
+                        sw_val = float(np.round(sw_val, 10))
+                        set_sweep(sw_val)
+                        time.sleep(delay_sweep)
+                        t = t_p()
+                        measured = {p: p() for p in params}
+                        I, C = self._compute_IC(measured, f, vrms)
+                        ds.add_result(
+                            (step_param, step_now),
+                            (sweep_param, sw_val),
+                            (t_p, t),
+                            *[(p, v) for p, v in measured.items()],
+                            (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                        )
+                        print(
+                            f"[{name}] step={step_now:.4g} | "
+                            f"sweep={sw_val:.4g} | "
+                            f"I={I:.3e} A | C={C:.3e} F | t={t:.1f}s"
+                        )
+                        time.sleep(delay_point)
+
+        print(f"{name} — DOWN run_id: {ds_d.run_id} | UP run_id: {ds_u.run_id}")
+        return ds_d.run_id, ds_u.run_id
+
+    # -----------------------------------------------------------------------
+    # Kernel rampe magnet : axe rapide = rampe continue de champ (GRPZ)
+    # Utilisé par sweep_T_B (2D).
+    # -----------------------------------------------------------------------
+
+    def _run_ramp_sweep(
+        self,
+        name: str,
+        step_param,
+        step_values: np.ndarray,
+        go_to_step,
+        B_start: float,
+        B_target: float,
+        B_rate: float,
+        params: list,
+        sleep: float = 0.5,
+        alternate_B: bool = False,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> int:
+        """
+        Kernel pour les sweeps où l'axe rapide est la rampe continue du magnet.
+
+        Pour chaque step : retour à B_start, go_to_step(val), puis rampe vers
+        B_target. alternate_B=True inverse B_start ↔ B_target à chaque step.
+
+        Returns
+        -------
+        int : run_id
+        """
+        magnet = self._magnet
+        f, vrms = self.excitation()
+        I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+        t_p  = ElapsedTime()
+
+        meas = Measurement(
+            name=f"{name}_{addname}",
+            exp=self.ctx.experiment,
+            station=self.ctx.station,
+        )
+        meas.register_parameter(step_param)
+        meas.register_parameter(magnet.GRPZ.field)
+        sp = (step_param, magnet.GRPZ.field)
+        meas.register_parameter(t_p, setpoints=sp)
+        self._register_params(meas, sp, params)
+        for p in (I_p, C_p, f_p, v_p):
+            meas.register_parameter(p, setpoints=sp)
+
+        b_from, b_to = B_start, B_target
+
+        with meas.run() as ds:
+            for step_val in step_values:
+                self._check_abort(abort_event)
+                step_val = float(np.round(step_val, 10))
+                self.go_to_B(b_from, B_rate, abort_event=abort_event)
+                step_now = go_to_step(step_val)
+
+                magnet.GRPZ.ramp_status("HOLD")
+                magnet.GRPZ.field_ramp_rate(B_rate)
+                magnet.GRPZ.field_target(b_to)
+                t_p.reset()
+                magnet.ramp(mode="simul")
+
+                while magnet.GRPZ.ramp_status() == "TO SET":
+                    if abort_event is not None and abort_event.is_set():
+                        magnet.GRPZ.ramp_status("HOLD")
+                        print("  Rampe stoppée (HOLD) — abort demandé")
+                        raise MeasurementAborted(f"{name} interrompu pendant la rampe")
+                    B = magnet.GRPZ.field()
+                    t = t_p()
+                    measured = {p: p() for p in params}
+                    I, C = self._compute_IC(measured, f, vrms)
+                    ds.add_result(
+                        (step_param, step_now),
+                        (magnet.GRPZ.field, B),
+                        (t_p, t),
+                        *[(p, v) for p, v in measured.items()],
+                        (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                    )
+                    print(
+                        f"[{name}] step={step_now:.4g} | "
+                        f"B={B:.4f} T | C={C:.3e} F | t={t:.1f}s"
+                    )
+                    time.sleep(sleep)
+
+                if alternate_B:
+                    b_from, b_to = b_to, b_from   # zigzag pour le prochain step
+
+        print(f"{name} — run_id: {ds.run_id}")
+        return ds.run_id
+
+    # -----------------------------------------------------------------------
+    # 1D — Sweep champ magnétique (rampe continue, seul setpoint = B)
+    # -----------------------------------------------------------------------
+
+    def sweep_B(
+        self,
+        B_target: float = 0.0,
+        ramp_rate: float = 0.005,
+        sleep: float = 0.5,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> int:
+        """
+        Balayage 1D du champ magnétique pendant la rampe continue.
+
+        Returns
+        -------
+        int : run_id QCoDeS
+        """
+        magnet = self._magnet
+        params = self._collect_params(exclude=[self.magnet_name])
+        f, vrms = self.excitation()
+        I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+        t_p  = ElapsedTime()
+
+        meas = Measurement(
+            name=f"sweep_B_{addname}",
+            exp=self.ctx.experiment,
+            station=self.ctx.station,
+        )
+        meas.register_parameter(magnet.GRPZ.field)
+        sp = (magnet.GRPZ.field,)
+        meas.register_parameter(t_p, setpoints=sp)
+        self._register_params(meas, sp, params)
+        for p in (I_p, C_p, f_p, v_p):
+            meas.register_parameter(p, setpoints=sp)
+
+        t_p.reset()
+
+        with meas.run() as ds:
+            magnet.GRPZ.ramp_status("HOLD")
+            magnet.GRPZ.field_ramp_rate(ramp_rate)
+            magnet.GRPZ.field_target(B_target)
+            magnet.ramp(mode="simul")
+            while magnet.GRPZ.ramp_status() == "TO SET":
+                if abort_event is not None and abort_event.is_set():
+                    magnet.GRPZ.ramp_status("HOLD")
+                    print("  Rampe stoppée (HOLD) — abort demandé")
+                    raise MeasurementAborted("sweep_B interrompu")
+                B = magnet.GRPZ.field()
+                t = t_p()
+                measured = {p: p() for p in params}
+                I, C = self._compute_IC(measured, f, vrms)
+                ds.add_result(
+                    (magnet.GRPZ.field, B),
+                    (t_p, t),
+                    *[(p, v) for p, v in measured.items()],
+                    (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                )
+                print(f"B={B:.4f} T | I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+                time.sleep(sleep)
+
+        print(f"sweep_B — run_id: {ds.run_id}")
+        return ds.run_id
+
+    # -----------------------------------------------------------------------
+    # 1D — Sweep tension de grille (N cycles UP / DOWN)
+    # -----------------------------------------------------------------------
+
+    def sweep_gate(
+        self,
+        Vmin: float = -5.0,
+        Vmax: float = 5.0,
+        step: float = 0.01,
+        N: int = 1,
+        delay: float = 0.05,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        Balayage de la tension de grille (N cycles UP / DOWN).
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+        vg_p = self._vg
+        elapsed = ElapsedTime()
+        params = self._collect_params()
+        f, vrms = self.excitation()
+        sweep_down = _make_lin_sweep(Vmax, Vmin, step)
+        sweep_up   = _make_lin_sweep(Vmin, Vmax, step)
+        
+
+        def _register(meas):
+            cycle = ManualParameter("cycle", label="Cycle", unit="")
+            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+            t_p = ElapsedTime()
+            meas.register_parameter(cycle)
+            meas.register_parameter(vg_p)
+            sp = (cycle, vg_p)
+            self._register_params(meas, sp, params)
+            for p in (I_p, C_p, f_p, v_p, t_p):
+                meas.register_parameter(p, setpoints=sp)
+            return cycle, I_p, C_p, f_p, v_p, t_p
+
+        meas_d = Measurement(name="Vg_sweep_DOWN_" + addname, exp=self.ctx.experiment, station=self.ctx.station)
+        meas_u = Measurement(name="Vg_sweep_UP_"   + addname, exp=self.ctx.experiment, station=self.ctx.station)
+        cyc_d, I_d, C_d, f_d, v_d, t_d = _register(meas_d)
+        cyc_u, I_u, C_u, f_u, v_u, t_u = _register(meas_u)
+
+        self.set_Vg(Vmax, step, abort_event=abort_event)
+
+        with meas_d.run() as ds_d, meas_u.run() as ds_u:
+            elapsed.reset()
+            for n in range(N):
+                self._check_abort(abort_event)
+                for ds, cyc, I_p, C_p, f_p, v_p, t_p, vg_sweep in [
+                    (ds_d, cyc_d, I_d, C_d, f_d, v_d, t_d, sweep_down),
+                    (ds_u, cyc_u, I_u, C_u, f_u, v_u, t_u, sweep_up),
+                ]:
+                    for vg in vg_sweep:
+                        self._check_abort(abort_event)
+                        vg = float(np.round(vg, 10))
+                        vg_p(vg)
+                        time.sleep(delay)
+                        t  = elapsed()
+                        measured = {p: p() for p in params}
+                        I, C = self._compute_IC(measured, f, vrms)
+                        ds.add_result(
+                            (cyc, n), (vg_p, vg), (t_p, t),
+                            *[(p, v) for p, v in measured.items()],
+                            (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                        )
+                        print(f"[n={n}] Vg={vg:.3f} V | I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+
+        print(f"sweep_gate — DOWN run_id: {ds_d.run_id} | UP run_id: {ds_u.run_id}")
+        return ds_d.run_id, ds_u.run_id
+    
+    
+    def sweep_frequency(
+        self,
+        fmin: float = 10,
+        fmax: float = 10000,
+        step: float = 5,
+        N: int = 1,
+        delay: float = 0.1,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        Balayage de fréquence (N cycles DOWN / UP).
+
+        La tension Vac est maintenue constante.
+        La fréquence est pilotée par l'oscillateur interne du lock-in.
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+
+        # Vérifications
+        if fmin <= 0 or fmax <= 0:
+            raise ValueError("Les fréquences doivent être positives.")
+
+        if fmax <= fmin:
+            raise ValueError("fmax doit être supérieur à fmin.")
+
+        if step <= 0:
+            raise ValueError("step doit être strictement positif.")
+
+        if N < 1:
+            raise ValueError("N doit être supérieur ou égal à 1.")
+
+        # Paramètres de l'oscillateur
+        exc = self._exc
+
+        # On conserve l'amplitude initiale
+        f_initial, vrms = self.excitation()
+
+        # Grilles de fréquence
+        sweep_down = _make_lin_sweep(fmax, fmin, step)
+        sweep_up = _make_lin_sweep(fmin, fmax, step)
+
+        # Paramètres à mesurer
+        params = self._collect_params()
+
+        # Paramètre de fréquence utilisé comme setpoint QCoDeS
+        freq_p = getattr(exc, self.exc_freq_param)
+
+        # Temps écoulé
+        elapsed = ElapsedTime()
+
+        def _register(meas):
+            cycle = ManualParameter(
+                name="cycle",
+                label="Cycle",
+                unit=""
+            )
+
+            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+            t_p = ElapsedTime()
+
+            meas.register_parameter(cycle)
+            meas.register_parameter(freq_p)
+
+            sp = (cycle, freq_p)
+
+            self._register_params(meas, sp, params)
+
+            for p in (I_p, C_p, f_p, v_p, t_p):
+                meas.register_parameter(p, setpoints=sp)
+
+            return cycle, I_p, C_p, f_p, v_p, t_p
+
+        # Measurements DOWN et UP
+        meas_d = Measurement(
+            name="frequency_sweep_DOWN_" + addname,
+            exp=self.ctx.experiment,
+            station=self.ctx.station,
+        )
+
+        meas_u = Measurement(
+            name="frequency_sweep_UP_" + addname,
+            exp=self.ctx.experiment,
+            station=self.ctx.station,
+        )
+
+        cyc_d, I_d, C_d, f_d, v_d, t_d = _register(meas_d)
+        cyc_u, I_u, C_u, f_u, v_u, t_u = _register(meas_u)
+
+        # On démarre à fmax
+        self.set_frequency(fmax)
+        
+        print("DOWN :", sweep_down[:10])
+        print("UP   :", sweep_up[:10])
+        print("Nombre de points DOWN :", len(sweep_down))
+        print("Nombre de points UP :", len(sweep_up))
+
+        with meas_d.run() as ds_d, meas_u.run() as ds_u:
+
+            elapsed.reset()
+
+            for n in range(N):
+
+                self._check_abort(abort_event)
+
+                # DOWN puis UP
+                for ds, cyc, I_p, C_p, f_p, v_p, t_p, freq_sweep in [
+                    (
+                        ds_d, cyc_d, I_d, C_d,
+                        f_d, v_d, t_d, sweep_down
+                    ),
+                    (
+                        ds_u, cyc_u, I_u, C_u,
+                        f_u, v_u, t_u, sweep_up
+                    ),
+                ]:
+
+                    for freq in freq_sweep:
+
+                        self._check_abort(abort_event)
+
+                        freq = float(np.round(freq, 10))
+
+                        # Réglage fréquence
+                        self.set_frequency(freq)
+
+                        # Temps de stabilisation
+                        time.sleep(delay)
+
+                        # Lecture fréquence et amplitude réelles
+                        f_actual, vrms_actual = self.excitation()
+
+                        # Temps écoulé
+                        t = elapsed()
+
+                        # Acquisition des paramètres
+                        measured = {
+                            p: p() for p in params
+                        }
+
+                        # Calcul courant et capacité
+                        I, C = self._compute_IC(
+                            measured,
+                            f_actual,
+                            vrms_actual
+                        )
+
+                        # Enregistrement QCoDeS
+                        ds.add_result(
+                            (cyc, n),
+                            (freq_p, f_actual),
+                            (t_p, t),
+                            *[
+                                (p, value)
+                                for p, value in measured.items()
+                            ],
+                            (I_p, I),
+                            (C_p, C),
+                            (f_p, f_actual),
+                            (v_p, vrms_actual),
+                        )
+
+                        print(
+                            f"[n={n}] "
+                            f"f={f_actual:.3f} Hz | "
+                            f"Vac={vrms_actual:.4g} Vrms | "
+                            f"I={I:.3e} A | "
+                            f"C={C:.3e} F | "
+                            f"t={t:.1f}s"
+                        )
+
+        print(
+            f"sweep_frequency — "
+            f"DOWN run_id: {ds_d.run_id} | "
+            f"UP run_id: {ds_u.run_id}"
+        )
+
+        # Retour à la fréquence initiale
+        self.set_frequency(f_initial)
+
+        return ds_d.run_id, ds_u.run_id
+
+    # -----------------------------------------------------------------------
+    # 2D — Champ × Grille  →  délégué à _run_2d_sweep
+    # -----------------------------------------------------------------------
+
+    def sweep_B_Vg(
+        self,
+        Bmin: float = -12.0,
+        Bmax: float = 0.0,
+        Bstep: float = 0.1,
+        B_rate: float = 0.005,
+        Vgmin: float = -5.0,
+        Vgmax: float = 5.0,
+        Vgstep: float = 0.01,
+        delay_vg: float = 0.01,
+        delay_point: float = 0.05,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        2D : pour chaque champ B fixé, balayage Vg DOWN puis UP.
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+        vg_p   = self._vg
+        params = self._collect_params(exclude=[self.magnet_name])
+
+        self.set_Vg(Vgmax, Vgstep, abort_event=abort_event)
+
+        return self._run_2d_sweep(
+            name            = "2D_B_Vg",
+            step_param      = self._magnet.GRPZ.field,
+            step_values     = _make_lin_sweep(Bmin, Bmax, Bstep),
+            sweep_param     = vg_p,
+            sweep_values_dn = _make_lin_sweep(Vgmax, Vgmin, Vgstep),
+            sweep_values_up = _make_lin_sweep(Vgmin, Vgmax, Vgstep),
+            go_to_step      = lambda B: self.go_to_B(B, B_rate, abort_event=abort_event),
+            go_to_sweep_start = lambda V: self.set_Vg(V, Vgstep, abort_event=abort_event),
+            set_sweep       = vg_p,
+            params          = params,
+            delay_sweep     = delay_vg,
+            delay_point     = delay_point,
+            addname         = addname,
+            C_name          = C_name,
+            abort_event     = abort_event,
+        )
+
+    # -----------------------------------------------------------------------
+    # 2D — Température × Champ  →  délégué à _run_ramp_sweep
+    # -----------------------------------------------------------------------
+
+    def sweep_T_B(
+        self,
+        T_list: np.ndarray | list,
+        Bmin: float = -0.3,
+        Bmax: float = 0.3,
+        B_rate: float = 0.0005,
+        sleep: float = 2.0,
+        alternate_B: bool = True,
+        tol_T: float = 0.016,
+        recheck_delay: float = 15.0,
+        stable_delay: float = 30.0,
+        lakeshore_output: int = 1,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> int:
+        """
+        2D : pour chaque température fixée, balayage continu du champ (rampe).
+        Le sens Bmin→Bmax s'inverse à chaque T si alternate_B=True (zigzag).
+
+        Returns
+        -------
+        int : run_id
+        """
+        T_p    = Parameter(name="T", label="Temperature", unit="K")
+        params = self._collect_params(exclude=[self.magnet_name])
+
+        def _go_to_step(T_target: float) -> float:
+            ls = self._ls
+            output = getattr(ls, f"output_{lakeshore_output}")
+            output.setpoint.set(T_target)
+            self.wait_stabilization(
+                T_target,
+                tol=tol_T,
+                recheck_delay=recheck_delay,
+                stable_delay=stable_delay,
+                abort_event=abort_event,
+            )
+            return ls.D.temperature()   # valeur réelle lue
+
+        return self._run_ramp_sweep(
+            name        = "2D_T_B",
+            step_param  = T_p,
+            step_values = np.asarray(T_list),
+            go_to_step  = _go_to_step,
+            B_start     = Bmin,
+            B_target    = Bmax,
+            B_rate      = B_rate,
+            params      = params,
+            sleep       = sleep,
+            alternate_B = alternate_B,
+            addname     = addname,
+            C_name      = C_name,
+            abort_event = abort_event,
+        )
+
+    # -----------------------------------------------------------------------
+    # 2D — Température × Grille  →  délégué à _run_2d_sweep
+    # -----------------------------------------------------------------------
+
+    def sweep_T_Vg(
+        self,
+        T_list: np.ndarray | list,
+        Vgmin: float = -5.0,
+        Vgmax: float = 5.0,
+        Vgstep: float = 0.01,
+        delay_vg: float = 0.01,
+        delay_point: float = 0.05,
+        tol_T: float = 0.016,
+        recheck_delay: float = 15.0,
+        stable_delay: float = 30.0,
+        lakeshore_output: int = 1,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        2D : pour chaque température fixée, balayage Vg DOWN puis UP.
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+        vg_p   = self._vg
+        T_p    = Parameter(name="T", label="Temperature", unit="K")
+        params = self._collect_params()
+
+        def _go_to_step(T_target: float) -> float:
+            ls = self._ls
+            output = getattr(ls, f"output_{lakeshore_output}")
+            output.setpoint.set(T_target)
+            self.wait_stabilization(
+                T_target,
+                tol=tol_T,
+                recheck_delay=recheck_delay,
+                stable_delay=stable_delay,
+                abort_event=abort_event,
+            )
+            return ls.D.temperature()
+
+        self.set_Vg(Vgmax, Vgstep, abort_event=abort_event)
+
+        return self._run_2d_sweep(
+            name              = "2D_T_Vg",
+            step_param        = T_p,
+            step_values       = np.asarray(T_list),
+            sweep_param       = vg_p,
+            sweep_values_dn   = _make_lin_sweep(Vgmax, Vgmin, Vgstep),
+            sweep_values_up   = _make_lin_sweep(Vgmin, Vgmax, Vgstep),
+            go_to_step        = _go_to_step,
+            go_to_sweep_start = lambda V: self.set_Vg(V, Vgstep, abort_event=abort_event),
+            set_sweep         = vg_p,
+            params            = params,
+            delay_sweep       = delay_vg,
+            delay_point       = delay_point,
+            addname           = addname,
+            C_name            = C_name,
+            abort_event       = abort_event,
+        )
