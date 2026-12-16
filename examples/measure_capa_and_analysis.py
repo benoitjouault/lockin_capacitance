@@ -47,15 +47,28 @@ print(worker.excitation())                    # (f, Vrms) lus sur l'oscillateur
 # worker.wait_stabilization(T=4.2, tol=0.016, recheck_delay=15.0, stable_delay=30.0)
 
 
+
 #%%
-# =============================================================================
-# 1D — balayage de fréquence (Vac constant)
-# =============================================================================
+
+worker.sweep_frequency(f_initial=2, f_final=100, npts=60, scale="log",
+                       auto_tc=True, tc_periods=10, tc_settle=10)
+
+# worker.sweep_frequency(
+#     f_initial = 2, f_final = 100, npts = 60, scale = "log",
+#     delay     = 0.25,   # attente minimale (s)
+#     n_periods = 0,      # attente ≥ n_periods / f
+#     auto_tc   = True,   # TC du lock-in ≥ 3/f, attente ≥ 5·TC
+#)
+#%%
+# # =============================================================================
+# # 1D — balayage de fréquence (Vac constant)
+# # =============================================================================
 
 worker.sweep_frequency(
     f_initial = 10,     # Hz
     f_final   = 1000,   # Hz (peut être < f_initial)
-    step      = 5,      # Hz
+    #step      = 5,      # Hz
+    npts= 100,
     delay     = 0.5,   # s
     addname   = "",
     C_name    = "C",
@@ -88,62 +101,74 @@ from qcodes.dataset import initialise_or_create_database_at, load_by_run_spec
 # ---------------------------------------------------------------------------
 DB_PATH = "2026_TEST.db"
 RUN_ID  = 16
+#RUN_ID  = 21
+RUN_ID=22
+RUN_ID=24
 LOCKIN  = "lockin1"      # lock-in de rôle "I"
 IGAIN   = -1e4           # V/A, comme dans setup_config_capa.py
 VGAIN   = 1 / 11.0       # atténuation de l'additionneur
 # ---------------------------------------------------------------------------
 
-initialise_or_create_database_at(DB_PATH)
-ds = load_by_run_spec(captured_run_id=RUN_ID)
-df = ds.to_pandas_dataframe().reset_index()
+RUNS= [16,22,24,26]
 
-f    = df["frequency"].to_numpy()          # Hz, relu à chaque point
-vrms = df["Vac_rms"].to_numpy()            # Vrms (avant l'additionneur)
-X    = df[f"{LOCKIN}_x"].to_numpy()
-Y    = df[f"{LOCKIN}_y"].to_numpy()
-
-order = np.argsort(f)
-f, vrms, X, Y = f[order], vrms[order], X[order], Y[order]
-
-I_complex = (X + 1j * Y) / IGAIN           # courant complexe (A)
-norm      = 2 * np.pi * f * vrms * VGAIN   # ω·V sur la grille
-
-C_Y   = I_complex.imag / norm
-C_R   = np.abs(I_complex) / norm
-phase = np.degrees(np.angle(I_complex))    # 90° pour une capa idéale
-
-Z   = (vrms * VGAIN) / I_complex           # impédance vue par l'excitation (Ω)
-C_Z = -1 / (2 * np.pi * f * Z.imag)
-R_s = Z.real
-
-# Contrôle : C_Y doit coïncider avec la colonne C enregistrée
-C_saved = df["C"].to_numpy()[order]
-ecart = np.nanmax(np.abs(C_Y - C_saved) / np.abs(C_saved))
-print(f"Écart max C_Y / C enregistré : {ecart:.2e}  (≈0 si IGAIN et VGAIN sont les bons)")
+fig, (ax1, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(8, 9))
+for RUN_ID in RUNS:
+    
+    initialise_or_create_database_at(DB_PATH)
+    ds = load_by_run_spec(captured_run_id=RUN_ID)
+    df = ds.to_pandas_dataframe().reset_index()
+    
+    f    = df["frequency"].to_numpy()          # Hz, relu à chaque point
+    vrms = df["Vac_rms"].to_numpy()            # Vrms (avant l'additionneur)
+    X    = df[f"{LOCKIN}_x"].to_numpy()
+    Y    = df[f"{LOCKIN}_y"].to_numpy()
+    
+    if RUN_ID==26:
+        X=X/100.0
+        Y=Y/100.0
+        
+    order = np.argsort(f)
+    f, vrms, X, Y = f[order], vrms[order], X[order], Y[order]
+    
+    I_complex = (X + 1j * Y) / IGAIN           # courant complexe (A)
+    norm      = 2 * np.pi * f * vrms * VGAIN   # ω·V sur la grille
+    
+    C_Y   = I_complex.imag / norm
+    C_R   = np.abs(I_complex) / norm
+    phase = np.degrees(np.angle(I_complex))    # 90° pour une capa idéale
+    
+    Z   = (vrms * VGAIN) / I_complex           # impédance vue par l'excitation (Ω)
+    C_Z = -1 / (2 * np.pi * f * Z.imag)
+    R_s = Z.real
+    
+    # Contrôle : C_Y doit coïncider avec la colonne C enregistrée
+    C_saved = df["C"].to_numpy()[order]
+    ecart = np.nanmax(np.abs(C_Y - C_saved) / np.abs(C_saved))
+    print(f"Écart max C_Y / C enregistré : {ecart:.2e}  (≈0 si IGAIN et VGAIN sont les bons)")
 
 # ---------------------------------------------------------------------------
-fig, (ax1, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(8, 9))
 
-ax1.plot(f, C_Y * 1e9, "o-", ms=3, label=r"$C_Y$ (Y seul)")
-ax1.plot(f, C_R * 1e9, "s-", ms=3, label=r"$C_R$ ($\sqrt{X^2+Y^2}$)")
-ax1.plot(f, C_Z * 1e9, "^-", ms=3, label=r"$C_Z = -1/(\omega\,\mathrm{Im}\,Z)$")
-ax1.set_ylabel("C (nF)")
-ax1.legend()
-ax1.grid(ls="--", alpha=0.5)
-ax1.set_title(f"{ds.name} — run {RUN_ID}")
-
-ax2.plot(f, phase, "o-", ms=3, color="C2")
-ax2.axhline(90, color="k", ls=":", lw=1, label="capa idéale (90°)")
-ax2.set_ylabel("Phase du courant (°)")
-ax2.legend()
-ax2.grid(ls="--", alpha=0.5)
-
-ax3.plot(f, R_s / 1e3, "o-", ms=3, color="C3")
-ax3.set_xlabel("Fréquence (Hz)")
-ax3.set_ylabel(r"$R_s$ = Re Z (k$\Omega$)")
-ax3.grid(ls="--", alpha=0.5)
-
-fig.tight_layout()
+    
+    ax1.plot(f, C_Y * 1e9, "o-", ms=3, label=r"$C_Y$ (Y seul)")
+    ax1.plot(f, C_R * 1e9, "s-", ms=3, label=r"$C_R$ ($\sqrt{X^2+Y^2}$)")
+    ax1.plot(f, C_Z * 1e9, "^-", ms=3, label=r"$C_Z = -1/(\omega\,\mathrm{Im}\,Z)$")
+    ax1.set_ylabel("C (nF)")
+    ax1.legend()
+    ax1.grid(ls="--", alpha=0.5)
+    ax1.set_title(f"{ds.name} — run {RUN_ID}")
+    
+    ax2.plot(f, phase, "o-", ms=3, color="C2")
+    ax2.axhline(90, color="k", ls=":", lw=1, label="capa idéale (90°)")
+    ax2.set_ylabel("Phase du courant (°)")
+    ax2.legend()
+    ax2.grid(ls="--", alpha=0.5)
+    
+    ax3.plot(f, R_s / 1e3, "o-", ms=3, color="C3")
+    ax3.set_xlabel("Fréquence (Hz)")
+    ax3.set_ylabel(r"$R_s$ = Re Z (k$\Omega$)")
+    ax3.grid(ls="--", alpha=0.5)
+    
+    fig.tight_layout()
 plt.show()
 
 
