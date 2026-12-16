@@ -22,8 +22,14 @@ All sweeps are methods of `CapacitanceWorker`. Each returns the QCoDeS run id(s)
 ### `sweep_gate(Vmin, Vmax, step, N=1, delay=0.05)`
 N cycles Vmax → Vmin (DOWN) then Vmin → Vmax (UP). Setpoints: `cycle`, `Vg`. Returns `(run_id_down, run_id_up)`.
 
-### `sweep_frequency(f_initial, f_final, npts=101, scale="lin", delay=0.1)`
+### `sweep_frequency(f_initial, f_final, npts=101, scale="lin", delay=0.1, n_periods=0, auto_tc=False, tc_periods=3, tc_settle=5)`
 Single sweep of `npts` points from f_initial to f_final (both included, descending if f_final < f_initial) at constant Vac. `scale="lin"` spaces the points evenly in f, `scale="log"` evenly in log f (same number of points per decade). Setpoint: `frequency` only. f and Vac are read back at every point. The oscillator returns to the frequency it had before the sweep, also if the sweep is interrupted. Returns `run_id`.
+
+Waiting time at each point adapts to the frequency:
+
+    wait = max(delay, n_periods / f, tc_settle · TC   if auto_tc)
+
+With `auto_tc=True`, the time constant of the "I" lock-in is set at each frequency to the smallest available value ≥ `tc_periods / f`, so low frequencies are properly filtered while high frequencies stay fast. The available time constants are read once at the start of the sweep (requires `time_constant` index and `time_constant_value` parameters, as in the `PerkinElmer7225` driver of `lab_instrument`), and the original time constant is restored at the end.
 
 ### `sweep_B(B_target, ramp_rate=0.005, sleep=0.5)`
 Records continuously while the magnet ramps from its current field to `B_target`, one point every `sleep` seconds. Returns `run_id`.

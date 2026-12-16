@@ -654,6 +654,51 @@ class CapacitanceWorker:
         return ds_d.run_id, ds_u.run_id
     
     
+    # -----------------------------------------------------------------------
+    # Helpers pour sweep_frequency
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _time_constant_table(li) -> dict[int, float]:
+        """
+        {index: TC en s} pour toutes les constantes de temps du lock-in.
+        Lit chaque valeur en réglant l'index puis en lisant time_constant_value,
+        et remet l'index d'origine.
+        """
+        if not (hasattr(li, "time_constant") and hasattr(li, "time_constant_value")):
+            raise RuntimeError(
+                f"auto_tc : {li.name} n'a pas les paramètres "
+                f"time_constant et time_constant_value"
+            )
+        v = li.time_constant.vals
+        idx_range = range(v.min_value, v.max_value + 1)
+        current = li.time_constant()
+        table = {}
+        try:
+            for i in idx_range:
+                li.time_constant(i)
+                table[i] = li.time_constant_value()
+        finally:
+            li.time_constant(current)
+        return table
+
+    @staticmethod
+    def _pick_time_constant(table: dict[int, float], tc_min: float) -> tuple[int, float]:
+        """Plus petite TC ≥ tc_min ; à défaut, la plus grande disponible."""
+        ok = [(tc, i) for i, tc in table.items() if tc >= tc_min]
+        tc, i = min(ok) if ok else max((tc, i) for i, tc in table.items())
+        return i, tc
+
+    def _sleep_abortable(self, duration: float, abort_event=None) -> None:
+        """time.sleep découpé en tranches de 0,5 s pour réagir à un abort."""
+        end = time.monotonic() + duration
+        while True:
+            self._check_abort(abort_event)
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.5, remaining))
+
     def sweep_frequency(
         self,
         f_initial: float = 10.0,
@@ -661,6 +706,10 @@ class CapacitanceWorker:
         npts: int = 101,
         scale: str = "lin",
         delay: float = 0.1,
+        n_periods: float = 0.0,
+        auto_tc: bool = False,
+        tc_periods: float = 3.0,
+        tc_settle: float = 5.0,
         addname: str = "",
         C_name: str = "C",
         abort_event=None,
@@ -678,7 +727,20 @@ class CapacitanceWorker:
             Points espacés régulièrement en f ("lin") ou en log f ("log",
             même nombre de points par décade).
         delay : float
-            Attente après chaque changement de fréquence (s).
+            Attente minimale après chaque changement de fréquence (s).
+        n_periods : float
+            Attente d'au moins n_periods périodes : max(delay, n_periods / f).
+        auto_tc : bool
+            Si True, la constante de temps du lock-in de rôle "I" est réglée à
+            chaque fréquence sur la plus petite TC disponible ≥ tc_periods / f,
+            et l'attente vaut au moins tc_settle · TC. La TC d'origine est
+            remise à la fin. Le lock-in doit exposer `time_constant` (index)
+            et `time_constant_value` (s), comme le driver PerkinElmer7225.
+        tc_periods, tc_settle : float
+            Voir auto_tc (défauts : TC ≥ 3 périodes, attente ≥ 5 TC).
+
+        Attente effective à chaque point :
+            max(delay, n_periods / f, tc_settle · TC si auto_tc)
 
         f et V_ac,rms sont relus sur l'oscillateur à chaque point. À la fin,
         l'oscillateur revient à la fréquence qu'il avait avant le balayage.
@@ -702,6 +764,13 @@ class CapacitanceWorker:
         f_before = freq_p()
         params   = self._collect_params()
 
+        if auto_tc:
+            li = self._li_i
+            tc_before = li.time_constant()
+            tc_table = self._time_constant_table(li)
+            print(f"  TC disponibles : {min(tc_table.values()):.3g} s "
+                  f"→ {max(tc_table.values()):.3g} s ({len(tc_table)} valeurs)")
+
         I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
         t_p = ElapsedTime()
 
@@ -724,7 +793,14 @@ class CapacitanceWorker:
                 for f_set in sweep:
                     self._check_abort(abort_event)
                     freq_p(float(np.round(f_set, 10)))
-                    time.sleep(delay)
+                    wait = max(delay, n_periods / f_set)
+                    tc_txt = ""
+                    if auto_tc:
+                        idx, tc = self._pick_time_constant(tc_table, tc_periods / f_set)
+                        li.time_constant(idx)
+                        wait = max(wait, tc_settle * tc)
+                        tc_txt = f" | TC={tc:.3g}s"
+                    self._sleep_abortable(wait, abort_event)
                     f, vrms = self.excitation()
                     t = t_p()
                     measured = {p: p() for p in params}
@@ -735,9 +811,12 @@ class CapacitanceWorker:
                         (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
                     )
                     print(f"f={f:.3f} Hz | Vac={vrms:.4g} Vrms | "
-                          f"I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+                          f"I={I:.3e} A | C={C:.3e} F | "
+                          f"attente={wait:.2f}s{tc_txt} | t={t:.1f}s")
         finally:
             self.set_frequency(f_before)
+            if auto_tc:
+                li.time_constant(tc_before)
 
         print(f"sweep_frequency — run_id: {ds.run_id}")
         return ds.run_id

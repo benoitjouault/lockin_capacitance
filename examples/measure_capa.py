@@ -71,7 +71,9 @@ worker.sweep_frequency(
     f_final   = 1000,   # Hz (peut être < f_initial)
     npts      = 101,    # nombre de points
     scale     = "log",  # "lin" ou "log"
-    delay     = 0.25,   # s
+    delay     = 0.25,   # s, attente minimale
+    n_periods = 0,      # attente ≥ n_periods / f
+    auto_tc   = True,   # TC du lock-in ≥ 3/f, attente ≥ 5·TC
     addname   = "",
     C_name    = "C",
 )
