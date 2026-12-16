@@ -22,8 +22,8 @@ All sweeps are methods of `CapacitanceWorker`. Each returns the QCoDeS run id(s)
 ### `sweep_gate(Vmin, Vmax, step, N=1, delay=0.05)`
 N cycles Vmax → Vmin (DOWN) then Vmin → Vmax (UP). Setpoints: `cycle`, `Vg`. Returns `(run_id_down, run_id_up)`.
 
-### `sweep_frequency(f_initial, f_final, step, delay=0.1)`
-Single sweep from f_initial to f_final (descending if f_final < f_initial) at constant Vac. Setpoint: `frequency` only. f and Vac are read back at every point. The oscillator returns to the frequency it had before the sweep, also if the sweep is interrupted. Returns `run_id`.
+### `sweep_frequency(f_initial, f_final, npts=101, scale="lin", delay=0.1)`
+Single sweep of `npts` points from f_initial to f_final (both included, descending if f_final < f_initial) at constant Vac. `scale="lin"` spaces the points evenly in f, `scale="log"` evenly in log f (same number of points per decade). Setpoint: `frequency` only. f and Vac are read back at every point. The oscillator returns to the frequency it had before the sweep, also if the sweep is interrupted. Returns `run_id`.
 
 ### `sweep_B(B_target, ramp_rate=0.005, sleep=0.5)`
 Records continuously while the magnet ramps from its current field to `B_target`, one point every `sleep` seconds. Returns `run_id`.

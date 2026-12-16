@@ -69,7 +69,8 @@ worker.sweep_gate(
 worker.sweep_frequency(
     f_initial = 10,     # Hz
     f_final   = 1000,   # Hz (peut être < f_initial)
-    step      = 5,      # Hz
+    npts      = 101,    # nombre de points
+    scale     = "log",  # "lin" ou "log"
     delay     = 0.25,   # s
     addname   = "",
     C_name    = "C",

@@ -658,7 +658,8 @@ class CapacitanceWorker:
         self,
         f_initial: float = 10.0,
         f_final: float = 1000.0,
-        step: float = 5.0,
+        npts: int = 101,
+        scale: str = "lin",
         delay: float = 0.1,
         addname: str = "",
         C_name: str = "C",
@@ -667,7 +668,18 @@ class CapacitanceWorker:
         """
         Balayage unique de la fréquence de f_initial à f_final (Vac constant).
 
-        f_final peut être inférieur à f_initial (balayage descendant).
+        Parameters
+        ----------
+        f_initial, f_final : float
+            Bornes (Hz), incluses. f_final < f_initial → balayage descendant.
+        npts : int
+            Nombre de points (≥ 2).
+        scale : "lin" ou "log"
+            Points espacés régulièrement en f ("lin") ou en log f ("log",
+            même nombre de points par décade).
+        delay : float
+            Attente après chaque changement de fréquence (s).
+
         f et V_ac,rms sont relus sur l'oscillateur à chaque point. À la fin,
         l'oscillateur revient à la fréquence qu'il avait avant le balayage.
 
@@ -677,10 +689,17 @@ class CapacitanceWorker:
         """
         if f_initial <= 0 or f_final <= 0:
             raise ValueError("Les fréquences doivent être positives.")
+        if npts < 2:
+            raise ValueError("npts doit être ≥ 2.")
+        if scale == "lin":
+            sweep = np.linspace(f_initial, f_final, npts)
+        elif scale == "log":
+            sweep = np.geomspace(f_initial, f_final, npts)
+        else:
+            raise ValueError("scale doit valoir 'lin' ou 'log'.")
 
         freq_p   = getattr(self._exc, self.exc_freq_param)
         f_before = freq_p()
-        sweep    = _make_lin_sweep(f_initial, f_final, step)
         params   = self._collect_params()
 
         I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
