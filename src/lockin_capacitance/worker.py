@@ -1038,3 +1038,208 @@ class CapacitanceWorker:
             C_name            = C_name,
             abort_event       = abort_event,
         )
+
+
+# -----------------------------------------------------------------------
+# 2D — Frequence × Grille  
+# -----------------------------------------------------------------------
+
+
+    def sweep_gate_frequency(
+        self,
+        frequencies=None,
+        f_initial: float = 10.0,
+        f_final: float = 1000.0,
+        nfreq: int = 5,
+        scale: str = "log",
+        Vmin: float = -5.0,
+        Vmax: float = 5.0,
+        step: float = 0.01,
+        N: int = 1,
+        delay: float = 0.05,
+        f_delay: float = 1.0,
+        n_periods: float = 0.0,
+        auto_tc: bool = False,
+        tc_periods: float = 3.0,
+        tc_settle: float = 5.0,
+        tc_point: float = 0.0,
+        addname: str = "",
+        C_name: str = "C",
+        abort_event=None,
+    ) -> tuple[int, int]:
+        """
+        Balayages de grille (N cycles DOWN / UP) répétés à plusieurs fréquences.
+
+        Boucle externe : fréquence. À chaque fréquence, N cycles
+        Vmax → Vmin (DOWN) puis Vmin → Vmax (UP), comme sweep_gate.
+        Chaque cycle se termine à Vmax : pas de rampe entre deux fréquences.
+
+        Parameters
+        ----------
+        frequencies : array-like ou None
+            Liste explicite de fréquences (Hz). Si None, la liste est
+            construite à partir de f_initial, f_final, nfreq et scale.
+        f_initial, f_final : float
+            Bornes (Hz), incluses (si frequencies est None).
+        nfreq : int
+            Nombre de fréquences (≥ 1).
+        scale : "lin" ou "log"
+            Espacement des fréquences.
+        Vmin, Vmax, step, N : voir sweep_gate.
+        delay : float
+            Attente minimale à chaque point de Vg (s).
+        f_delay : float
+            Attente minimale après chaque changement de fréquence (s).
+        n_periods : float
+            Attente après changement de fréquence d'au moins n_periods / f.
+        auto_tc : bool
+            Si True, la TC du lock-in de rôle "I" est réglée à chaque
+            fréquence sur la plus petite TC ≥ tc_periods / f (voir
+            sweep_frequency). La TC d'origine est remise à la fin.
+        tc_periods, tc_settle : float
+            TC ≥ tc_periods périodes ; attente après changement de
+            fréquence ≥ tc_settle · TC.
+        tc_point : float
+            Si auto_tc, attente à chaque point de Vg ≥ tc_point · TC
+            (0 = désactivé, seul `delay` compte).
+
+        Attentes effectives :
+            après changement de f : max(f_delay, n_periods / f, tc_settle · TC)
+            à chaque point de Vg  : max(delay, tc_point · TC)
+
+        Données : deux datasets (DOWN et UP), setpoints (f_set, cycle, Vg).
+        f_set est un ManualParameter dédié (fréquence de consigne), distinct
+        du paramètre de fréquence de l'instrument : il ne peut donc pas
+        entrer en conflit avec les paramètres lus sur les instruments.
+        f et V_ac,rms sont relus sur l'oscillateur à chaque fréquence.
+        À la fin, l'oscillateur revient à sa fréquence initiale.
+
+        Returns
+        -------
+        (run_id_down, run_id_up)
+        """
+        # --- liste des fréquences ---
+        if frequencies is not None:
+            freqs = np.asarray(frequencies, dtype=float).ravel()
+        else:
+            if nfreq < 1:
+                raise ValueError("nfreq doit être ≥ 1.")
+            if scale == "lin":
+                freqs = np.linspace(f_initial, f_final, nfreq)
+            elif scale == "log":
+                freqs = np.geomspace(f_initial, f_final, nfreq)
+            else:
+                raise ValueError("scale doit valoir 'lin' ou 'log'.")
+        if freqs.size == 0 or np.any(freqs <= 0):
+            raise ValueError("Les fréquences doivent être positives.")
+
+        vg_p     = self._vg
+        freq_p   = getattr(self._exc, self.exc_freq_param)
+        f_before = freq_p()
+        sweep_down = _make_lin_sweep(Vmax, Vmin, step)
+        sweep_up   = _make_lin_sweep(Vmin, Vmax, step)
+
+        # Setpoint dédié : jamais le paramètre instrument lui-même.
+        SETPOINT_NAMES = {"f_set", "cycle", vg_p.full_name}
+
+        # Paramètres mesurés : on retire la fréquence de l'oscillateur
+        # (relue séparément via self.excitation()) et tout paramètre dont
+        # le nom entrerait en conflit avec un setpoint.
+        params = [
+            p for p in self._collect_params()
+            if p is not freq_p
+            and p.full_name != freq_p.full_name
+            and p.full_name not in SETPOINT_NAMES
+        ]
+
+        if auto_tc:
+            li = self._li_i
+            tc_before = li.time_constant()
+            tc_table = self._time_constant_table(li)
+            print(f"  TC disponibles : {min(tc_table.values()):.3g} s "
+                  f"→ {max(tc_table.values()):.3g} s ({len(tc_table)} valeurs)")
+
+        def _register(meas):
+            f_set_p = ManualParameter("f_set", label="Fréquence (consigne)", unit="Hz")
+            cycle   = ManualParameter("cycle", label="Cycle", unit="")
+            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+            t_p = ElapsedTime()
+
+            # Vérification des collisions de noms (cause du bug d'origine)
+            names = [p.full_name for p in (I_p, C_p, f_p, v_p, t_p)]
+            names += [p.full_name for p in params]
+            clash = [n for n in set(names)
+                     if names.count(n) > 1 or n in SETPOINT_NAMES]
+            if clash:
+                raise ValueError(
+                    f"Noms de paramètres en conflit dans le dataset : {clash}")
+
+            meas.register_parameter(f_set_p)
+            meas.register_parameter(cycle)
+            meas.register_parameter(vg_p)
+            sp = (f_set_p, cycle, vg_p)
+            self._register_params(meas, sp, params)
+            for p in (I_p, C_p, f_p, v_p, t_p):
+                meas.register_parameter(p, setpoints=sp)
+            return f_set_p, cycle, I_p, C_p, f_p, v_p, t_p
+
+        meas_d = Measurement(name="Vg_f_sweep_DOWN_" + addname, exp=self.ctx.experiment, station=self.ctx.station)
+        meas_u = Measurement(name="Vg_f_sweep_UP_"   + addname, exp=self.ctx.experiment, station=self.ctx.station)
+        fs_d, cyc_d, I_d, C_d, f_d, v_d, t_d = _register(meas_d)
+        fs_u, cyc_u, I_u, C_u, f_u, v_u, t_u = _register(meas_u)
+
+        elapsed = ElapsedTime()
+        self.set_frequency(float(freqs[0]))
+        self.set_Vg(Vmax, step, abort_event=abort_event)
+
+        try:
+            with meas_d.run() as ds_d, meas_u.run() as ds_u:
+                elapsed.reset()
+                for f_set in freqs:
+                    self._check_abort(abort_event)
+                    f_set = float(np.round(f_set, 2))
+                    freq_p(f_set)
+
+                    wait = max(f_delay, n_periods / f_set)
+                    point_wait = delay
+                    tc_txt = ""
+                    if auto_tc:
+                        idx, tc = self._pick_time_constant(tc_table, tc_periods / f_set)
+                        li.time_constant(idx)
+                        wait = max(wait, tc_settle * tc)
+                        point_wait = max(delay, tc_point * tc)
+                        tc_txt = f" | TC={tc:.3g}s"
+                    self._sleep_abortable(wait, abort_event)
+
+                    f, vrms = self.excitation()
+                    print(f"=== f={f:.3f} Hz | Vac={vrms:.4g} Vrms | "
+                          f"attente={wait:.2f}s | délai/point={point_wait:.3g}s{tc_txt}")
+
+                    for n in range(N):
+                        self._check_abort(abort_event)
+                        for ds, fs_p, cyc, I_p, C_p, f_p, v_p, t_p, vg_sweep in [
+                            (ds_d, fs_d, cyc_d, I_d, C_d, f_d, v_d, t_d, sweep_down),
+                            (ds_u, fs_u, cyc_u, I_u, C_u, f_u, v_u, t_u, sweep_up),
+                        ]:
+                            for vg in vg_sweep:
+                                self._check_abort(abort_event)
+                                vg = float(np.round(vg, 10))
+                                vg_p(vg)
+                                time.sleep(point_wait)
+                                t = elapsed()
+                                measured = {p: p() for p in params}
+                                I, C = self._compute_IC(measured, f, vrms)
+                                ds.add_result(
+                                    (fs_p, f_set), (cyc, n), (vg_p, vg), (t_p, t),
+                                    *[(p, v) for p, v in measured.items()],
+                                    (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                                )
+                                print(f"[f={f:.2f} Hz | n={n}] Vg={vg:.3f} V | "
+                                      f"I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+        finally:
+            self.set_frequency(f_before)
+            if auto_tc:
+                li.time_constant(tc_before)
+
+        print(f"sweep_gate_frequency — DOWN run_id: {ds_d.run_id} | UP run_id: {ds_u.run_id}")
+        return ds_d.run_id, ds_u.run_id
