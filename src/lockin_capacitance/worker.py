@@ -18,7 +18,7 @@ Classe CapacitanceWorker — mesures capacitives sur QCoDeS.
 
 Sweeps disponibles :
     - sweep_B         : balayage champ magnétique (1D, pendant rampe continue)
-    - sweep_gate      : balayage tension de grille (1D, N cycles UP/DOWN)
+    - sweep_gate      : balayage tension de grille (1D, Vg_initial → Vg_final)
     - sweep_frequency : balayage de fréquence (1D, f_initial → f_final)
     - sweep_B_Vg      : 2D champ × grille  (step=B, sweep=Vg UP+DOWN)
     - sweep_T_B       : 2D température × champ (rampe continue)
@@ -579,83 +579,109 @@ class CapacitanceWorker:
         return ds.run_id
 
     # -----------------------------------------------------------------------
-    # 1D — Sweep tension de grille (N cycles UP / DOWN)
+    # 1D — Sweep tension de grille (balayage unique, TC adaptée à f)
     # -----------------------------------------------------------------------
 
     def sweep_gate(
         self,
-        Vmin: float = -5.0,
-        Vmax: float = 5.0,
-        step: float = 0.01,
-        N: int = 1,
-        delay: float = 0.05,
+        Vg_initial: float = -1.0,
+        Vg_final: float = 0.0,
+        npts: int | None = None,
+        v_step: float | None = None,
+        delay: float = 0.1,
+        n_periods: float = 0.0,
+        auto_tc: bool = False,
+        tc_periods: float = 3.0,
+        tc_settle: float = 5.0,
         addname: str = "",
         C_name: str = "C",
         abort_event=None,
-    ) -> tuple[int, int]:
+    ) -> int:
         """
-        Balayage de la tension de grille (N cycles UP / DOWN).
+        Balayage unique de la grille de Vg_initial à Vg_final, à fréquence fixe.
+
+        Parameters
+        ----------
+        Vg_initial, Vg_final : float
+            Bornes (V), incluses. Vg_final < Vg_initial → balayage descendant.
+        npts, v_step :
+            Donner l'un OU l'autre : nombre de points, ou pas en tension (V).
+            Avec v_step, le pas est légèrement ajusté pour tomber exactement
+            sur Vg_final.
+        delay, n_periods, auto_tc, tc_periods, tc_settle :
+            Comme pour sweep_frequency. La fréquence f est lue sur
+            l'oscillateur au début ; l'attente à chaque point vaut
+                max(delay, n_periods / f, tc_settle · TC   si auto_tc)
+            avec, si auto_tc, TC = plus petite constante de temps ≥ tc_periods / f
+            (réglée une seule fois, TC d'origine remise à la fin).
+
+        La grille est d'abord amenée doucement à Vg_initial (set_Vg), et reste
+        à Vg_final à la fin.
 
         Returns
         -------
-        (run_id_down, run_id_up)
+        int : run_id QCoDeS
         """
-        vg_p = self._vg
-        elapsed = ElapsedTime()
+        if (npts is None) == (v_step is None):
+            raise ValueError("Donner soit npts, soit v_step (et pas les deux).")
+        if npts is not None:
+            if npts < 2:
+                raise ValueError("npts doit être ≥ 2.")
+            sweep = np.linspace(Vg_initial, Vg_final, npts)
+        else:
+            sweep = _make_lin_sweep(Vg_initial, Vg_final, v_step)
+
+        vg_p   = self._vg
         params = self._collect_params()
         f, vrms = self.excitation()
-        sweep_down = _make_lin_sweep(Vmax, Vmin, step)
-        sweep_up   = _make_lin_sweep(Vmin, Vmax, step)
-        
 
-        def _register(meas):
-            cycle = ManualParameter("cycle", label="Cycle", unit="")
-            I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
-            t_p = ElapsedTime()
-            meas.register_parameter(cycle)
-            meas.register_parameter(vg_p)
-            sp = (cycle, vg_p)
-            self._register_params(meas, sp, params)
-            for p in (I_p, C_p, f_p, v_p, t_p):
-                meas.register_parameter(p, setpoints=sp)
-            return cycle, I_p, C_p, f_p, v_p, t_p
+        tc_state = self._prepare_time_constant(auto_tc)
+        wait, tc_txt = self._apply_wait(f, delay, n_periods, tc_state,
+                                        tc_periods, tc_settle)
+        n = len(sweep)
+        print(f"  f = {f:.4g} Hz | {n} points | attente/point = {wait:.2f} s{tc_txt} "
+              f"| durée ≈ {n * wait / 60:.1f} min")
 
-        meas_d = Measurement(name="Vg_sweep_DOWN_" + addname, exp=self.ctx.experiment, station=self.ctx.station)
-        meas_u = Measurement(name="Vg_sweep_UP_"   + addname, exp=self.ctx.experiment, station=self.ctx.station)
-        cyc_d, I_d, C_d, f_d, v_d, t_d = _register(meas_d)
-        cyc_u, I_u, C_u, f_u, v_u, t_u = _register(meas_u)
+        I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
+        t_p = ElapsedTime()
 
-        self.set_Vg(Vmax, step, abort_event=abort_event)
+        meas = Measurement(
+            name=f"Vg_sweep_{addname}",
+            exp=self.ctx.experiment,
+            station=self.ctx.station,
+        )
+        meas.register_parameter(vg_p)
+        sp = (vg_p,)
+        self._register_params(meas, sp, params)
+        for p in (I_p, C_p, f_p, v_p, t_p):
+            meas.register_parameter(p, setpoints=sp)
 
-        with meas_d.run() as ds_d, meas_u.run() as ds_u:
-            elapsed.reset()
-            for n in range(N):
-                self._check_abort(abort_event)
-                for ds, cyc, I_p, C_p, f_p, v_p, t_p, vg_sweep in [
-                    (ds_d, cyc_d, I_d, C_d, f_d, v_d, t_d, sweep_down),
-                    (ds_u, cyc_u, I_u, C_u, f_u, v_u, t_u, sweep_up),
-                ]:
-                    for vg in vg_sweep:
-                        self._check_abort(abort_event)
-                        vg = float(np.round(vg, 10))
-                        vg_p(vg)
-                        time.sleep(delay)
-                        t  = elapsed()
-                        measured = {p: p() for p in params}
-                        I, C = self._compute_IC(measured, f, vrms)
-                        ds.add_result(
-                            (cyc, n), (vg_p, vg), (t_p, t),
-                            *[(p, v) for p, v in measured.items()],
-                            (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
-                        )
-                        print(f"[n={n}] Vg={vg:.3f} V | I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+        try:
+            self.set_Vg(Vg_initial, abort_event=abort_event)
+            with meas.run() as ds:
+                t_p.reset()
+                for vg in sweep:
+                    self._check_abort(abort_event)
+                    vg = float(np.round(vg, 10))
+                    vg_p(vg)
+                    self._sleep_abortable(wait, abort_event)
+                    t = t_p()
+                    measured = {p: p() for p in params}
+                    I, C = self._compute_IC(measured, f, vrms)
+                    ds.add_result(
+                        (vg_p, vg), (t_p, t),
+                        *[(p, v) for p, v in measured.items()],
+                        (I_p, I), (C_p, C), (f_p, f), (v_p, vrms),
+                    )
+                    print(f"Vg={vg:.4f} V | I={I:.3e} A | C={C:.3e} F | t={t:.1f}s")
+        finally:
+            self._restore_time_constant(tc_state)
 
-        print(f"sweep_gate — DOWN run_id: {ds_d.run_id} | UP run_id: {ds_u.run_id}")
-        return ds_d.run_id, ds_u.run_id
-    
-    
+        print(f"sweep_gate — run_id: {ds.run_id}")
+        return ds.run_id
+
     # -----------------------------------------------------------------------
-    # Helpers pour sweep_frequency
+    # Helpers pour sweep_gate / sweep_frequency
     # -----------------------------------------------------------------------
 
     @staticmethod
@@ -698,6 +724,36 @@ class CapacitanceWorker:
             if remaining <= 0:
                 return
             time.sleep(min(0.5, remaining))
+
+    def _prepare_time_constant(self, auto_tc: bool):
+        """Si auto_tc : (lock-in I, TC d'origine, table des TC) ; sinon None."""
+        if not auto_tc:
+            return None
+        li = self._li_i
+        tc_before = li.time_constant()
+        table = self._time_constant_table(li)
+        print(f"  TC disponibles : {min(table.values()):.3g} s "
+              f"→ {max(table.values()):.3g} s ({len(table)} valeurs)")
+        return li, tc_before, table
+
+    def _apply_wait(self, f, delay, n_periods, tc_state, tc_periods, tc_settle):
+        """
+        Règle la TC pour la fréquence f (si tc_state) et renvoie
+        (attente en s, texte à afficher).
+        """
+        wait = max(delay, n_periods / f)
+        if tc_state is None:
+            return wait, ""
+        li, _, table = tc_state
+        idx, tc = self._pick_time_constant(table, tc_periods / f)
+        li.time_constant(idx)
+        return max(wait, tc_settle * tc), f" | TC={tc:.3g}s"
+
+    @staticmethod
+    def _restore_time_constant(tc_state) -> None:
+        if tc_state is not None:
+            li, tc_before, _ = tc_state
+            li.time_constant(tc_before)
 
     def sweep_frequency(
         self,
@@ -764,12 +820,7 @@ class CapacitanceWorker:
         f_before = freq_p()
         params   = self._collect_params()
 
-        if auto_tc:
-            li = self._li_i
-            tc_before = li.time_constant()
-            tc_table = self._time_constant_table(li)
-            print(f"  TC disponibles : {min(tc_table.values()):.3g} s "
-                  f"→ {max(tc_table.values()):.3g} s ({len(tc_table)} valeurs)")
+        tc_state = self._prepare_time_constant(auto_tc)
 
         I_p, C_p, f_p, v_p = self._make_IC_params(C_name)
         t_p = ElapsedTime()
@@ -793,13 +844,8 @@ class CapacitanceWorker:
                 for f_set in sweep:
                     self._check_abort(abort_event)
                     freq_p(float(np.round(f_set, 10)))
-                    wait = max(delay, n_periods / f_set)
-                    tc_txt = ""
-                    if auto_tc:
-                        idx, tc = self._pick_time_constant(tc_table, tc_periods / f_set)
-                        li.time_constant(idx)
-                        wait = max(wait, tc_settle * tc)
-                        tc_txt = f" | TC={tc:.3g}s"
+                    wait, tc_txt = self._apply_wait(f_set, delay, n_periods, tc_state,
+                                                    tc_periods, tc_settle)
                     self._sleep_abortable(wait, abort_event)
                     f, vrms = self.excitation()
                     t = t_p()
@@ -815,8 +861,7 @@ class CapacitanceWorker:
                           f"attente={wait:.2f}s{tc_txt} | t={t:.1f}s")
         finally:
             self.set_frequency(f_before)
-            if auto_tc:
-                li.time_constant(tc_before)
+            self._restore_time_constant(tc_state)
 
         print(f"sweep_frequency — run_id: {ds.run_id}")
         return ds.run_id

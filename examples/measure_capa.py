@@ -48,17 +48,20 @@ print(worker.excitation())                    # (f, Vrms) lus sur l'oscillateur
 
 #%%
 # =============================================================================
-# 1D — balayage de grille (N cycles DOWN/UP)
+# 1D — balayage de grille (fréquence fixe, TC adaptée à f)
 # =============================================================================
 
+worker.set_frequency(25.6)           # Hz
 worker.sweep_gate(
-    Vmin    = -1.0,   # V
-    Vmax    = 0.0,    # V
-    step    = 0.01,   # V
-    N       = 1,
-    delay   = 0.3,    # s (≳ 3-5 constantes de temps du lock-in)
-    addname = "",
-    C_name  = "C",
+    Vg_initial = -4.5,   # V
+    Vg_final   = 0.0,    # V
+    v_step     = 0.05,   # V  (ou npts = 91, mais pas les deux)
+    delay      = 0.1,    # s, attente minimale
+    auto_tc    = True,   # TC du lock-in ≥ tc_periods/f, attente ≥ tc_settle·TC
+    tc_periods = 10,
+    tc_settle  = 10,
+    addname    = "",
+    C_name     = "C",
 )
 
 #%%

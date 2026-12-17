@@ -66,11 +66,36 @@ def test_make_lin_sweep():
 
 def test_sweep_gate_recovers_C(worker):
     worker.set_Vg(0.0, step=0.1, delay=0)
-    id_d, id_u = worker.sweep_gate(Vmin=-0.2, Vmax=0.2, step=0.1, N=2, delay=0)
-    for run_id in (id_d, id_u):
-        C = load_by_id(run_id).get_parameter_data("C")["C"]["C"]
-        assert len(C) == 2 * 5
-        assert np.allclose(C, C0)
+    run_id = worker.sweep_gate(Vg_initial=0.0, Vg_final=0.4, npts=5, delay=0)
+    data = load_by_id(run_id).get_parameter_data("C")["C"]
+    assert set(data) == {"lockin1_dac1", "C"}          # pas de "cycle"
+    assert np.allclose(data["lockin1_dac1"], [0.0, 0.1, 0.2, 0.3, 0.4])
+    assert np.allclose(data["C"], C0)
+    assert worker._vg() == pytest.approx(0.4)          # la grille reste à Vg_final
+
+
+def test_sweep_gate_v_step_and_args(worker):
+    worker.set_Vg(0.0, step=0.1, delay=0)
+    run_id = worker.sweep_gate(Vg_initial=0.0, Vg_final=-0.3, v_step=0.1, delay=0)
+    vg = load_by_id(run_id).get_parameter_data("C")["C"]["lockin1_dac1"]
+    assert np.allclose(vg, [0.0, -0.1, -0.2, -0.3])     # balayage descendant
+    with pytest.raises(ValueError):
+        worker.sweep_gate(Vg_initial=0, Vg_final=1)                    # ni l'un ni l'autre
+    with pytest.raises(ValueError):
+        worker.sweep_gate(Vg_initial=0, Vg_final=1, npts=5, v_step=0.1)  # les deux
+
+
+def test_sweep_gate_auto_tc(worker, monkeypatch):
+    waits = []
+    monkeypatch.setattr(worker, "_sleep_abortable", lambda d, a=None: waits.append(d))
+    li = worker._li_i
+    li.time_constant(5)
+    worker.set_frequency(20.0)                  # TC ≥ 3/20 = 0.15 s → 0.2 s
+    worker.set_Vg(0.0, step=0.1, delay=0)
+    worker.sweep_gate(Vg_initial=0.0, Vg_final=0.2, npts=3,
+                      delay=0.05, auto_tc=True)
+    assert np.allclose(waits, [1.0, 1.0, 1.0])  # 5 × 0.2 s
+    assert li.time_constant() == 5              # TC d'origine remise
 
 
 def test_sweep_frequency_recovers_C_and_restores_f(worker):
